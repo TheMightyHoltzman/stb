@@ -16,11 +16,11 @@ from pydantic import BaseModel, Field
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 IG_USER_ID = os.environ["IG_USER_ID"]
 IG_ACCESS_TOKEN = os.environ["IG_ACCESS_TOKEN"]
-REPO = os.environ["GITHUB_REPOSITORY"]       # e.g., "username/sterling-bot"
+REPO = os.environ["GITHUB_REPOSITORY"]       # e.g., "TheMightyHoltzman/stb"
 BRANCH = os.environ.get("GITHUB_REF_NAME", "main")
 
-# Use graph.instagram.com for Instagram Login, or graph.facebook.com for Facebook/Unified Login
-GRAPH_BASE_URL = "https://graph.instagram.com/v21.0"
+# Verified endpoint for your Meta App token
+GRAPH_BASE_URL = "https://graph.facebook.com/v21.0"
 CARDS_DIR = Path("cards")
 
 
