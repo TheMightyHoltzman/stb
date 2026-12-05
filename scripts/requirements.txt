@@ -1,4 +1,0 @@
-google-genai
-pydantic
-pillow
-requests
