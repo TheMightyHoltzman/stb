@@ -6,6 +6,13 @@ on:
     - cron: "0 13 * * *"
   # Allows one-click manual test runs from the Actions tab
   workflow_dispatch:
+    inputs:
+      post_mode:
+        description: "Override POST_MODE for this run (idea or angle). Leave empty to use the repo variable."
+        required: false
+        default: ""
+        type: choice
+        options: ["", "idea", "angle"]
 
 permissions:
   # Required so the Python script can push the generated JPEG back to the repo
@@ -36,6 +43,8 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          # Precedence: manual run input > repo variable > repo secret > default ("idea")
+          POST_MODE: ${{ github.event.inputs.post_mode || vars.POST_MODE || secrets.POST_MODE || 'idea' }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
         run: python scripts/generate_and_publish.py

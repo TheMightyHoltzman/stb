@@ -1,4 +1,5 @@
 import datetime as dt
+import json
 import os
 import random
 import re
@@ -24,6 +25,27 @@ BRANCH = os.environ.get("GITHUB_REF_NAME", "main")
 GRAPH_BASE_URL = "https://graph.facebook.com/v21.0"
 CARDS_DIR = Path("cards")
 MAX_CAROUSEL_SLIDES = 10
+
+# Post source configuration:
+#   POST_MODE=idea  -> use the next unused idea from IDEAS_FILE (falls back to "angle" when empty)
+#   POST_MODE=angle -> always pick a random built-in angle
+POST_MODE = os.environ.get("POST_MODE", "").strip().lower() or "idea"
+DATA_DIR = Path("data")
+IDEAS_FILE = DATA_DIR / "ideas.json"            # queue of unused ideas
+USED_IDEAS_FILE = DATA_DIR / "used_ideas.json"  # archive of ideas + the posts generated from them
+
+# Built-in angles used in "angle" mode (and as the fallback when the idea queue is empty)
+OLD_ANGLES = [
+    "bragging that his Q4 pipeline altered local gravity or weather patterns",
+    "mocking people who read books past the front cover instead of using Zero-Text Assimilation",
+    "claiming sleep, brewed coffee, and walking forward are legacy bottlenecks",
+    "invoicing a minor everyday inconvenience as an executive stress-test consulting fee",
+    "putting a natural phenomenon or classic concept on a 90-day Performance Improvement Plan",
+    "explaining why chewing raw unroasted coffee beans on a wobble board beats a Series B",
+]
+ANGLES = [
+    "derailing about what a freeloader the moon is",
+]
 
 
 # --- 1. STRUCTURED GEMINI OUTPUT SCHEMA ---
@@ -89,28 +111,13 @@ def build_card_slides(dispatch: SterlingDispatch) -> list[tuple[str, str]]:
     return numbered
 
 
-def generate_sterling_content() -> SterlingDispatch:
-    """Uses Gemini Structured Outputs to generate a fresh quote and full post."""
+def generate_sterling_content(focus: str) -> SterlingDispatch:
+    """Uses Gemini Structured Outputs to generate a fresh quote and full post around `focus`."""
     client = genai.Client(api_key=GEMINI_API_KEY)
-
-    old_angles = [
-        "bragging that his Q4 pipeline altered local gravity or weather patterns",
-        "mocking people who read books past the front cover instead of using Zero-Text Assimilation",
-        "claiming sleep, brewed coffee, and walking forward are legacy bottlenecks",
-        "invoicing a minor everyday inconvenience as an executive stress-test consulting fee",
-        "putting a natural phenomenon or classic concept on a 90-day Performance Improvement Plan",
-        "explaining why chewing raw unroasted coffee beans on a wobble board beats a Series B",
-    ]
-
-    angles = [
-        "derailing about what a freeloader the moon is",
-    ]
-    
-    chosen_angle = random.choice(angles)
 
     prompt = (
         f"Generate a fresh satirical corporate thought-leadership post from Sterling T. Bloward, "
-        f"Founder & Managing Partner of Apex Paradigm Global. Focus on this angle: {chosen_angle}. "
+        f"Founder & Managing Partner of Apex Paradigm Global. {focus} "
         f"Keep the tone deadpan, unhinged, and hyper-corporate. "
         f"Write instagram_caption as 3 to 4 distinct paragraphs separated by blank lines so each paragraph "
         f"renders cleanly across the card deck."
@@ -126,6 +133,104 @@ def generate_sterling_content() -> SterlingDispatch:
         ),
     )
     return response.parsed
+
+
+# --- 1b. IDEA QUEUE (ideas.json -> used_ideas.json) ---
+def _load_json_list(path: Path) -> list:
+    if not path.exists():
+        return []
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        return []
+    data = json.loads(text)
+    if not isinstance(data, list):
+        raise ValueError(f"{path} must contain a JSON array")
+    return data
+
+
+def _save_json_list(path: Path, data: list) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _idea_text(entry) -> str:
+    """An idea is either a plain string or an object like {"text": "..."}."""
+    text = entry.get("text", "") if isinstance(entry, dict) else str(entry)
+    return text.strip()
+
+
+def pick_focus() -> tuple[str, str, object | None]:
+    """
+    Returns (mode_used, focus_instruction, idea_entry_or_None).
+    In "idea" mode the next queued idea is used; if the queue is empty we fall back to "angle".
+    """
+    if POST_MODE not in ("idea", "angle"):
+        raise ValueError(f"POST_MODE must be 'idea' or 'angle', got {POST_MODE!r}")
+
+    if POST_MODE == "idea":
+        for entry in _load_json_list(IDEAS_FILE):
+            text = _idea_text(entry)
+            if text:
+                print(f"   Mode: idea -> {text[:80]!r}")
+                return (
+                    "idea",
+                    f"Build the post around this idea supplied by the author: {text}. "
+                    f"Stay faithful to the idea and make it the centerpiece of the post.",
+                    entry,
+                )
+        print("   Idea queue is empty -> falling back to angle mode.")
+
+    angle = random.choice(ANGLES)
+    print(f"   Mode: angle -> {angle!r}")
+    return "angle", f"Focus on this angle: {angle}.", None
+
+
+def commit_and_push(paths: list[Path], message: str) -> None:
+    subprocess.run(["git", "config", "--local", "user.email", "github-actions[bot]@users.noreply.github.com"], check=True)
+    subprocess.run(["git", "config", "--local", "user.name", "github-actions[bot]"], check=True)
+    for p in paths:
+        subprocess.run(["git", "add", str(p)], check=True)
+    subprocess.run(["git", "commit", "-m", message], check=True)
+    subprocess.run(["git", "push", "origin", f"HEAD:{BRANCH}"], check=True)
+
+
+def mark_idea_used(
+    entry,
+    dispatch: SterlingDispatch,
+    media_id: str,
+    card_paths: list[Path],
+    timestamp: str,
+    pull: bool = True,
+) -> None:
+    """Moves `entry` from ideas.json to used_ideas.json (with the generated post) and commits both."""
+    if pull:
+        # Pick up any ideas added to the repo while this run was in progress.
+        subprocess.run(["git", "pull", "--rebase", "origin", BRANCH], check=True)
+
+    queue = _load_json_list(IDEAS_FILE)
+    remaining = list(queue)
+    if entry in remaining:
+        remaining.remove(entry)  # removes the first match only
+    else:
+        print("   Warning: idea no longer in queue (edited meanwhile?); still archiving it.")
+
+    used = _load_json_list(USED_IDEAS_FILE)
+    used.append(
+        {
+            "idea": entry,
+            "used_at": timestamp,
+            "instagram_media_id": media_id,
+            "cards": [p.as_posix() for p in card_paths],
+            "post": dispatch.model_dump(),
+        }
+    )
+
+    _save_json_list(IDEAS_FILE, remaining)
+    _save_json_list(USED_IDEAS_FILE, used)
+    commit_and_push(
+        [IDEAS_FILE, USED_IDEAS_FILE],
+        f"chore: mark idea as used ({_idea_text(entry)[:50]}) [skip ci]",
+    )
 
 
 # --- 2. PILLOW 1080x1350 QUOTE CARD RENDERER ---
@@ -285,16 +390,8 @@ def render_slide_card(
 # --- 3. GIT PUSH SO GITHUB HOSTS THE PUBLIC HTTPS URLS ---
 def push_cards_to_github(card_paths: list[Path]) -> list[str]:
     """Commits and pushes all generated JPEGs to GitHub, returning their raw HTTPS URLs."""
-    subprocess.run(["git", "config", "--local", "user.email", "github-actions[bot]@users.noreply.github.com"], check=True)
-    subprocess.run(["git", "config", "--local", "user.name", "github-actions[bot]"], check=True)
-    for p in card_paths:
-        subprocess.run(["git", "add", str(p)], check=True)
     names_summary = ", ".join(p.name for p in card_paths)
-    subprocess.run(
-        ["git", "commit", "-m", f"chore: add generated quote cards ({names_summary}) [skip ci]"],
-        check=True,
-    )
-    subprocess.run(["git", "push", "origin", f"HEAD:{BRANCH}"], check=True)
+    commit_and_push(card_paths, f"chore: add generated quote cards ({names_summary}) [skip ci]")
 
     urls = [
         f"https://raw.githubusercontent.com/{REPO}/{BRANCH}/{p.as_posix()}"
@@ -395,8 +492,11 @@ def publish_to_instagram(public_jpeg_urls: list[str], caption: str) -> str:
 def main() -> None:
     timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d_%H%M%S")
 
+    print("0. Choosing what the post is about...")
+    mode_used, focus, idea_entry = pick_focus()
+
     print("1. Generating fresh Sterling T. Bloward post via Gemini...")
-    dispatch = generate_sterling_content()
+    dispatch = generate_sterling_content(focus)
     slides = build_card_slides(dispatch)
     print(f"   Built {len(slides)} card slide(s) for the full post.")
 
@@ -421,6 +521,11 @@ def main() -> None:
     print("4. Publishing to Instagram via Graph API...")
     media_id = publish_to_instagram(public_jpeg_urls=public_urls, caption=dispatch.instagram_caption)
     print(f"Done! Published Instagram Media ID: {media_id}")
+
+    # Only consume the idea after the post is actually live, so a failed run doesn't burn it.
+    if mode_used == "idea" and idea_entry is not None:
+        print("5. Moving idea from ideas.json to used_ideas.json...")
+        mark_idea_used(idea_entry, dispatch, media_id, card_paths, timestamp)
 
 
 if __name__ == "__main__":
