@@ -3,7 +3,7 @@ name: Autonomous Sterling T. Bloward Instagram Bot
 on:
   schedule:
     # Runs daily at 13:00 UTC (adjust hour as needed)
-    - cron: "0 13 * * *"
+    - cron: "0 21 * * *"
   # Allows one-click manual test runs from the Actions tab
   workflow_dispatch:
     inputs:
