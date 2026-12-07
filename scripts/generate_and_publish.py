@@ -93,7 +93,7 @@ def generate_sterling_content() -> SterlingDispatch:
     """Uses Gemini Structured Outputs to generate a fresh quote and full post."""
     client = genai.Client(api_key=GEMINI_API_KEY)
 
-    angles = [
+    old_angles = [
         "bragging that his Q4 pipeline altered local gravity or weather patterns",
         "mocking people who read books past the front cover instead of using Zero-Text Assimilation",
         "claiming sleep, brewed coffee, and walking forward are legacy bottlenecks",
@@ -101,6 +101,11 @@ def generate_sterling_content() -> SterlingDispatch:
         "putting a natural phenomenon or classic concept on a 90-day Performance Improvement Plan",
         "explaining why chewing raw unroasted coffee beans on a wobble board beats a Series B",
     ]
+
+    angles = [
+        "derailing about what a freeloader the moon is",
+    ]
+    
     chosen_angle = random.choice(angles)
 
     prompt = (
