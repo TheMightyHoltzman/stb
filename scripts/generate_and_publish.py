@@ -1,3 +1,4 @@
+import base64
 import datetime as dt
 import json
 import os
@@ -135,6 +136,57 @@ def generate_sterling_content(focus: str) -> SterlingDispatch:
     return response.parsed
 
 
+# --- 1c. BACKGROUND PHOTO (author-supplied via the idea, else generated) ---
+PHOTO_MODEL = "gemini-3.1-flash-lite-image"  # Nano Banana 2 Lite: cheapest text-to-image
+
+
+def generate_photo(focus: str, dispatch: SterlingDispatch, timestamp: str) -> Path | None:
+    """Generates a 4:5 background photo for the whole card deck; None when generation yields nothing."""
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    prompt = (
+        f"Editorial photograph for a satirical corporate Instagram post. {focus} "
+        f"Visualize this statement, deadpan, absurd but believable, cinematic lighting: "
+        f"{dispatch.card_quote} "
+        f"Absolutely no text, letters, numbers, or watermarks in the image."
+    )
+    interaction = client.interactions.create(
+        model=PHOTO_MODEL,
+        input=prompt,
+        response_format={"type": "image", "mime_type": "image/jpeg", "aspect_ratio": "4:5"},
+    )
+    image = interaction.output_image
+    if not image or not image.data:
+        return None
+    path = CARDS_DIR / f"sterling_{timestamp}_photo.jpg"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(base64.b64decode(image.data))
+    return path
+
+
+def _idea_image(entry) -> Path | None:
+    """An idea entry may carry {"image": "photos/foo.jpg"} (repo-relative) for an author-supplied photo."""
+    if not isinstance(entry, dict):
+        return None
+    image = str(entry.get("image", "")).strip()
+    if not image:
+        return None
+    path = Path(image)
+    if not path.exists():
+        print(f"   Warning: supplied image {image!r} not found in repo; generating one instead.")
+        return None
+    return path
+
+
+def _cover_image(photo_path: Path, W: int, H: int) -> Image.Image:
+    """Scales and center-crops the photo to exactly cover the canvas."""
+    photo = Image.open(photo_path).convert("RGB")
+    scale = max(W / photo.width, H / photo.height)
+    photo = photo.resize((round(photo.width * scale), round(photo.height * scale)), Image.LANCZOS)
+    left = (photo.width - W) // 2
+    top = (photo.height - H) // 2
+    return photo.crop((left, top, left + W, top + H))
+
+
 # --- 1b. IDEA QUEUE (ideas.json -> used_ideas.json) ---
 def _load_json_list(path: Path) -> list:
     if not path.exists():
@@ -200,6 +252,7 @@ def mark_idea_used(
     media_id: str,
     card_paths: list[Path],
     timestamp: str,
+    photo_path: Path | None = None,
     pull: bool = True,
 ) -> None:
     """Moves `entry` from ideas.json to used_ideas.json (with the generated post) and commits both."""
@@ -215,15 +268,16 @@ def mark_idea_used(
         print("   Warning: idea no longer in queue (edited meanwhile?); still archiving it.")
 
     used = _load_json_list(USED_IDEAS_FILE)
-    used.append(
-        {
-            "idea": entry,
-            "used_at": timestamp,
-            "instagram_media_id": media_id,
-            "cards": [p.as_posix() for p in card_paths],
-            "post": dispatch.model_dump(),
-        }
-    )
+    record = {
+        "idea": entry,
+        "used_at": timestamp,
+        "instagram_media_id": media_id,
+        "cards": [p.as_posix() for p in card_paths],
+        "post": dispatch.model_dump(),
+    }
+    if photo_path is not None:
+        record["photo"] = photo_path.as_posix()
+    used.append(record)
 
     _save_json_list(IDEAS_FILE, remaining)
     _save_json_list(USED_IDEAS_FILE, used)
@@ -298,8 +352,9 @@ def render_slide_card(
     metric_badge: str,
     is_hero_quote: bool,
     output_path: Path,
+    photo_path: Path | None = None,
 ) -> None:
-    """Renders a 1080x1350 (4:5) matte obsidian card with generous padding and full text fit."""
+    """Renders a 1080x1350 (4:5) card; with a photo it becomes the darkened background, else matte obsidian."""
     W, H = 1080, 1350
     bg_color = (12, 13, 16)         # #0C0D10 Matte Obsidian
     quartz_color = (92, 98, 106)    # Brushed Smoked-Quartz Accent
@@ -307,6 +362,9 @@ def render_slide_card(
     muted_color = (150, 155, 165)   # Subtle Muted Gray
 
     img = Image.new("RGB", (W, H), color=bg_color)
+    if photo_path is not None:
+        # Darken heavily so the off-white text and quartz chrome stay readable on any photo
+        img = Image.blend(_cover_image(photo_path, W, H), Image.new("RGB", (W, H), (0, 0, 0)), 0.55)
     draw = ImageDraw.Draw(img)
 
     margin = 76
@@ -388,10 +446,11 @@ def render_slide_card(
 
 
 # --- 3. GIT PUSH SO GITHUB HOSTS THE PUBLIC HTTPS URLS ---
-def push_cards_to_github(card_paths: list[Path]) -> list[str]:
-    """Commits and pushes all generated JPEGs to GitHub, returning their raw HTTPS URLs."""
-    names_summary = ", ".join(p.name for p in card_paths)
-    commit_and_push(card_paths, f"chore: add generated quote cards ({names_summary}) [skip ci]")
+def push_cards_to_github(card_paths: list[Path], extra_paths: tuple[Path, ...] = ()) -> list[str]:
+    """Commits and pushes all generated JPEGs to GitHub, returning raw HTTPS URLs for the slides only."""
+    committed = list(card_paths) + list(extra_paths)
+    names_summary = ", ".join(p.name for p in committed)
+    commit_and_push(committed, f"chore: add generated quote cards ({names_summary}) [skip ci]")
 
     urls = [
         f"https://raw.githubusercontent.com/{REPO}/{BRANCH}/{p.as_posix()}"
@@ -500,21 +559,34 @@ def main() -> None:
     slides = build_card_slides(dispatch)
     print(f"   Built {len(slides)} card slide(s) for the full post.")
 
+    print("1b. Getting the background photo (author-supplied or generated)...")
+    photo_path = _idea_image(idea_entry) if idea_entry is not None else None
+    if photo_path is not None:
+        print(f"   Using supplied photo: {photo_path}")
+    else:
+        try:
+            photo_path = generate_photo(focus, dispatch, timestamp)
+            print(f"   Generated photo: {photo_path}")
+        except Exception as exc:
+            photo_path = None
+            print(f"   Photo generation failed ({exc}); falling back to plain obsidian cards.")
+
     card_paths: list[Path] = []
     for idx, (header, body_text) in enumerate(slides, start=1):
         card_path = CARDS_DIR / f"sterling_{timestamp}_{idx}.jpg"
-        print(f"2.{idx} Rendering 1080x1350 obsidian JPEG to {card_path}...")
+        print(f"2.{idx} Rendering 1080x1350 {'photo-backed' if photo_path else 'obsidian'} JPEG to {card_path}...")
         render_slide_card(
             body_text=body_text,
             eyebrow_header=header,
             metric_badge=dispatch.metric_badge,
             is_hero_quote=(idx == 1),
             output_path=card_path,
+            photo_path=photo_path,
         )
         card_paths.append(card_path)
 
     print("3. Pushing JPEG(s) to GitHub for public HTTPS hosting...")
-    public_urls = push_cards_to_github(card_paths)
+    public_urls = push_cards_to_github(card_paths, extra_paths=(photo_path,) if photo_path else ())
     for u in public_urls:
         print(f"   Public URL: {u}")
 
@@ -525,7 +597,7 @@ def main() -> None:
     # Only consume the idea after the post is actually live, so a failed run doesn't burn it.
     if mode_used == "idea" and idea_entry is not None:
         print("5. Moving idea from ideas.json to used_ideas.json...")
-        mark_idea_used(idea_entry, dispatch, media_id, card_paths, timestamp)
+        mark_idea_used(idea_entry, dispatch, media_id, card_paths, timestamp, photo_path=photo_path)
 
 
 if __name__ == "__main__":
